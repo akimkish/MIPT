@@ -9,8 +9,8 @@ func main() {
 	fmt.Println("Ledger service started")
 
 	examples := []Transaction{
-		{Amount: 12500000, Category: "Доход", Description: "Подработка", Date: "2026-12-01"},
-		{Amount: -45900, Category: "Еда", Description: "Обед", Date: "2026-12-02"},
+		{Amount: 125000, Category: "Доход", Description: "Подработка", Date: "2026-12-01"},
+		{Amount: -459, Category: "Еда", Description: "Обед", Date: "2026-12-02"},
 	}
 
 	for _, tx := range examples {
@@ -20,7 +20,7 @@ func main() {
 	}
 
 	for _, tx := range ListTransactions() {
-		fmt.Printf("ID: %d | Сумма: %d коп. | Категория: %s | Описание: %s | Дата: %s\n",
+		fmt.Printf("ID: %d | Сумма: %d руб. | Категория: %s | Описание: %s | Дата: %s\n",
 			tx.ID, tx.Amount, tx.Category, tx.Description, tx.Date)
 	}
 }

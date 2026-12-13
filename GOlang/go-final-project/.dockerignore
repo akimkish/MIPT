@@ -1,0 +1,17 @@
+# Включаем в контекст только файлы, необходимые для сборки модулей.
+**
+!gateway/
+!ledger/
+!gateway/**/
+!ledger/**/
+!gateway/**/*.go
+!ledger/**/*.go
+!gateway/go.mod
+!gateway/go.sum
+!ledger/go.mod
+!ledger/go.sum
+!ledger/budgets.json
+# Исключаем тесты, скрытые каталоги и каталоги с секретами.
+**/*_test.go
+**/.*/
+**/*secret*/

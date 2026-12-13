@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+option go_package = "example.com/go-services/ledger/gen/ledger/v1;ledgerv1";
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/duration.proto";
+
+service LedgerService {
+  rpc AddTransaction(CreateTransactionRequest) returns (Transaction);
+  rpc ListTransactions(google.protobuf.Empty) returns (ListTransactionsResponse);
+  rpc SetBudget(CreateBudgetRequest) returns (Budget);
+  rpc ListBudgets(google.protobuf.Empty) returns (ListBudgetsResponse);
+  rpc GetReportSummary(GetReportSummaryRequest) returns (GetReportSummaryResponse);
+  // При досрочном завершении импорта сводка передаётся в теле ответа.
+  // Если дедлайн RPC истёк до доставки ответа, транспорт возвращает DeadlineExceeded.
+  rpc BulkImportTransactions(BulkImportTransactionsRequest) returns (BulkImportResponse);
+}
+
+// Денежные поля содержат точные суммы в целых рублях. Формат дат — YYYY-MM-DD.
+message Transaction {
+  int64 id = 1;
+  int64 amount = 2;
+  string category = 3;
+  string description = 4;
+  string date = 5;
+}
+
+message Budget {
+  string category = 1;
+  int64 limit = 2;
+}
+
+message CreateTransactionRequest {
+  int64 amount = 1;
+  string category = 2;
+  string description = 3;
+  string date = 4;
+}
+
+message CreateBudgetRequest {
+  string category = 1;
+  int64 limit = 2;
+}
+
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1;
+}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+}
+
+message GetReportSummaryRequest {
+  string from = 1;
+  string to = 2;
+}
+
+message GetReportSummaryResponse {
+  map<string, int64> totals = 1;
+}
+
+message BulkImportTransactionsRequest {
+  repeated CreateTransactionRequest transactions = 1;
+  int32 workers = 2;
+  // Запас времени для сбора и отправки подтверждённых итогов до дедлайна RPC.
+  google.protobuf.Duration response_reserve = 3;
+}
+
+message BulkImportError {
+  int64 index = 1;
+  string error = 2;
+}
+
+message BulkImportSummary {
+  int64 accepted = 1;
+  int64 rejected = 2;
+  repeated BulkImportError errors = 3;
+}
+
+// Ledger завершает обработку до транспортного дедлайна и возвращает
+// все подтверждённые итоги в теле ответа, в том числе для больших пакетов.
+message BulkImportResponse {
+  BulkImportSummary summary = 1;
+  bool timed_out = 2;
+}
