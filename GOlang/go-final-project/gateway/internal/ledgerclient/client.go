@@ -3,6 +3,7 @@ package ledgerclient
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"time"
 
@@ -47,16 +48,19 @@ type BulkImportSummary struct {
 
 // Service задаёт операции Ledger, необходимые HTTP-обработчикам.
 type Service interface {
+	ImportCSV(context.Context, []byte) (*BulkImportSummary, error)
+	ExportCSV(context.Context) ([]byte, error)
+	DetailedReport(context.Context, string, string) (Report, error)
 	SetBudget(context.Context, Budget) error
 	ListBudgets(context.Context) ([]Budget, error)
 	CreateTransaction(context.Context, Transaction) (Transaction, error)
 	ImportTransactions(context.Context, []Transaction, int) (*BulkImportSummary, error)
 	ListTransactions(context.Context) ([]Transaction, error)
-	GetReportTotals(context.Context, string, string) (map[string]int64, error)
 }
 
 type Client struct {
-	rpc pb.LedgerServiceClient
+	Auth pb.AuthClient
+	rpc  pb.LedgerServiceClient
 }
 
 var _ Service = (*Client)(nil)
@@ -82,7 +86,7 @@ func Dial(ctx context.Context, address string) (*Client, func() error, error) {
 }
 
 func New(conn grpc.ClientConnInterface) *Client {
-	return &Client{rpc: pb.NewLedgerServiceClient(conn)}
+	return &Client{Auth: pb.NewAuthClient(conn), rpc: pb.NewLedgerServiceClient(conn)}
 }
 
 func (c *Client) CreateTransaction(ctx context.Context, tx Transaction) (Transaction, error) {
@@ -122,14 +126,6 @@ func (c *Client) ListBudgets(ctx context.Context) ([]Budget, error) {
 	return budgets, nil
 }
 
-func (c *Client) GetReportTotals(ctx context.Context, from, to string) (map[string]int64, error) {
-	reply, err := c.rpc.GetReportSummary(ctx, &pb.GetReportSummaryRequest{From: from, To: to})
-	if err != nil {
-		return nil, err
-	}
-	return reply.GetTotals(), nil
-}
-
 func (c *Client) ImportTransactions(ctx context.Context, txs []Transaction, workers int) (*BulkImportSummary, error) {
 	items := make([]*pb.CreateTransactionRequest, 0, len(txs))
 	for _, tx := range txs {
@@ -157,10 +153,7 @@ func (c *Client) ImportTransactions(ctx context.Context, txs []Transaction, work
 	if summaryMsg == nil {
 		return nil, status.Error(codes.Internal, "missing import summary")
 	}
-	summary := &BulkImportSummary{Accepted: summaryMsg.GetAccepted(), Rejected: summaryMsg.GetRejected()}
-	for _, issue := range summaryMsg.GetErrors() {
-		summary.Errors = append(summary.Errors, BulkImportError{Index: issue.GetIndex(), Message: issue.GetError()})
-	}
+	summary := importSummary(summaryMsg)
 	if reply.GetTimedOut() {
 		return summary, context.DeadlineExceeded
 	}
@@ -173,4 +166,46 @@ func transactionMessage(tx Transaction) *pb.CreateTransactionRequest {
 
 func fromTransaction(tx *pb.Transaction) Transaction {
 	return Transaction{ID: tx.GetId(), Amount: tx.GetAmount(), Category: tx.GetCategory(), Description: tx.GetDescription(), Date: tx.GetDate()}
+}
+
+type Report struct {
+	Totals      map[string]int64   `json:"totals"`
+	Total       int64              `json:"total"`
+	Percentages map[string]float64 `json:"percentages"`
+}
+
+func (c *Client) DetailedReport(ctx context.Context, from, to string) (Report, error) {
+	reply, err := c.rpc.GetReportSummary(ctx, &pb.GetReportSummaryRequest{From: from, To: to})
+	if err != nil {
+		return Report{}, err
+	}
+	return Report{reply.GetTotals(), reply.GetTotal(), reply.GetPercentages()}, nil
+}
+func (c *Client) ExportCSV(ctx context.Context) ([]byte, error) {
+	reply, err := c.rpc.ExportCSV(ctx, &emptypb.Empty{})
+	return reply.GetData(), err
+}
+func (c *Client) ImportCSV(ctx context.Context, data []byte) (*BulkImportSummary, error) {
+	reply, err := c.rpc.ImportCSV(ctx, &pb.CSVFile{Data: data})
+	if err != nil {
+		return nil, err
+	}
+	return importSummary(reply), nil
+}
+
+func importSummary(summaryMsg *pb.BulkImportSummary) *BulkImportSummary {
+	summary := &BulkImportSummary{Accepted: summaryMsg.GetAccepted(), Rejected: summaryMsg.GetRejected()}
+	for _, issue := range summaryMsg.GetErrors() {
+		summary.Errors = append(summary.Errors, BulkImportError{Index: issue.GetIndex(), Message: issue.GetError()})
+	}
+	return summary
+}
+
+// VerificationKey проверяет ответ Auth до запуска HTTP-сервера.
+func (c *Client) VerificationKey(ctx context.Context) (ed25519.PublicKey, error) {
+	reply, err := c.Auth.VerificationKey(ctx, &emptypb.Empty{})
+	if err != nil || len(reply.GetPublicKey()) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid Auth verification key")
+	}
+	return ed25519.PublicKey(reply.GetPublicKey()), nil
 }

@@ -24,16 +24,19 @@ func (h *handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "from must be on or before to")
 		return
 	}
-	report, err := h.store.GetReportTotals(r.Context(), from, to)
-	if requestStopped(w, r.Context(), err) {
+	report, err := h.store.DetailedReport(r.Context(), from, to)
+	if rpcFailed(w, r.Context(), err) {
 		return
 	}
-	if err != nil {
-		writeLedgerError(w, err)
+	if report.Totals == nil {
+		report.Totals = map[string]int64{}
+	}
+	if report.Percentages == nil {
+		report.Percentages = map[string]float64{}
+	}
+	if query.Get("details") == "true" {
+		writeJSON(w, http.StatusOK, report)
 		return
 	}
-	if report == nil {
-		report = map[string]int64{}
-	}
-	writeJSON(w, http.StatusOK, report)
+	writeJSON(w, http.StatusOK, report.Totals)
 }

@@ -72,3 +72,16 @@ type CategoryTotal struct {
 	// Amount хранит сумму в целых рублях.
 	Amount int `json:"amount"`
 }
+
+// ValidationError обозначает невалидные поля до обращения к хранилищу.
+type ValidationError struct{ Cause error }
+
+func (e ValidationError) Error() string { return e.Cause.Error() }
+func (e ValidationError) Unwrap() error { return e.Cause }
+
+// Report содержит суммы за период и доли текущих лимитов.
+type Report struct {
+	Totals      map[string]int64
+	Total       int64
+	Percentages map[string]float64
+}

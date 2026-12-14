@@ -7,11 +7,12 @@ import (
 	"log"
 	"time"
 
-	"ledger"
-	pb "ledger/gen/ledger/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"ledger"
+	pb "ledger/gen/ledger/v1"
+	"ledger/internal/domain"
 )
 
 // Server предоставляет по gRPC тот же сервис Ledger, который использует локальная команда.
@@ -29,9 +30,6 @@ func (s *Server) AddTransaction(ctx context.Context, req *pb.CreateTransactionRe
 	tx, err := transaction(req)
 	if err != nil {
 		return nil, err
-	}
-	if err := tx.Validate(); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	saved, err := s.service.CreateTransaction(ctx, tx)
 	if err != nil {
@@ -58,9 +56,6 @@ func (s *Server) SetBudget(ctx context.Context, req *pb.CreateBudgetRequest) (*p
 		return nil, status.Error(codes.InvalidArgument, "limit is outside the supported integer range")
 	}
 	b := ledger.Budget{Category: req.GetCategory(), Limit: limit}
-	if err := b.Validate(); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
 	if err := s.service.SetBudget(ctx, b); err != nil {
 		return nil, operationError(ctx, err)
 	}
@@ -93,15 +88,11 @@ func (s *Server) GetReportSummary(ctx context.Context, req *pb.GetReportSummaryR
 		return nil, status.Error(codes.InvalidArgument, "from must be on or before to")
 	}
 
-	totals, err := s.service.GetReportTotals(ctx, from, to)
+	report, err := s.service.DetailedReport(ctx, from, to)
 	if err != nil {
 		return nil, operationError(ctx, err)
 	}
-	result := make(map[string]int64, len(totals))
-	for category, total := range totals {
-		result[category] = int64(total)
-	}
-	return &pb.GetReportSummaryResponse{Totals: result}, nil
+	return &pb.GetReportSummaryResponse{Totals: report.Totals, Total: report.Total, Percentages: report.Percentages}, nil
 }
 
 func (s *Server) BulkImportTransactions(ctx context.Context, req *pb.BulkImportTransactionsRequest) (*pb.BulkImportResponse, error) {
@@ -170,7 +161,10 @@ func summaryMessage(summary ledger.BulkImportSummary) *pb.BulkImportSummary {
 
 // operationError оставляет подробности ошибок SQL в журнале Ledger.
 func operationError(ctx context.Context, err error) error {
+	var invalid domain.ValidationError
 	switch {
+	case errors.As(err, &invalid):
+		return status.Error(codes.InvalidArgument, invalid.Error())
 	case ctx.Err() != nil:
 		return status.FromContextError(ctx.Err()).Err()
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

@@ -47,12 +47,6 @@ func runImport(ctx context.Context, txs []domain.Transaction, workers int, creat
 	jobs := make(chan importJob)
 	results := make(chan importResult)
 	producerDone := make(chan struct{})
-	// collection передаёт сводку и признак неподтверждённого COMMIT.
-	type collection struct {
-		summary     domain.BulkImportSummary
-		unconfirmed bool
-	}
-	collected := make(chan collection)
 
 	go func() {
 		defer close(producerDone)
@@ -100,43 +94,38 @@ func runImport(ctx context.Context, txs []domain.Transaction, workers int, creat
 		close(results)
 	}()
 
-	go func() {
-		// Атомарные счётчики нужны по условию задания. Срез ошибок принадлежит коллектору.
-		var accepted, rejected atomic.Int64
-		failures := make([]domain.BulkImportError, 0)
-		var unconfirmed bool
-		// Дочитываем подтверждённые результаты даже после отмены запроса.
-		for result := range results {
-			if result.unconfirmed {
-				unconfirmed = true
-				continue
-			}
-			if result.message == "" {
-				accepted.Add(1)
-			} else {
-				rejected.Add(1)
-				failures = append(failures, domain.BulkImportError{Index: result.index, Message: result.message})
-			}
+	// Атомарные счётчики нужны по условию задания. Срез ошибок принадлежит коллектору.
+	var accepted, rejected atomic.Int64
+	failures := make([]domain.BulkImportError, 0)
+	var unconfirmed bool
+	// Дочитываем подтверждённые результаты даже после отмены запроса.
+	for result := range results {
+		if result.unconfirmed {
+			unconfirmed = true
+			continue
 		}
-		sort.Slice(failures, func(i, j int) bool { return failures[i].Index < failures[j].Index })
-		collected <- collection{domain.BulkImportSummary{Accepted: accepted.Load(), Rejected: rejected.Load(), Errors: failures}, unconfirmed}
-	}()
-
-	// Дожидаемся сводки коллектора и сигнала завершения производителя.
-	result := <-collected
+		if result.message == "" {
+			accepted.Add(1)
+		} else {
+			rejected.Add(1)
+			failures = append(failures, domain.BulkImportError{Index: result.index, Message: result.message})
+		}
+	}
+	sort.Slice(failures, func(i, j int) bool { return failures[i].Index < failures[j].Index })
+	summary := domain.BulkImportSummary{Accepted: accepted.Load(), Rejected: rejected.Load(), Errors: failures}
 	<-producerDone
 	if err := ctx.Err(); err != nil {
-		return result.summary, err
+		return summary, err
 	}
-	if result.unconfirmed {
-		return result.summary, domain.ErrCommitUnconfirmed
+	if unconfirmed {
+		return summary, domain.ErrCommitUnconfirmed
 	}
-	return result.summary, nil
+	return summary, nil
 }
 
 // importOutcome отличает подтверждённые отказы от неизвестных исходов и скрывает детали SQL.
 func importOutcome(ctx context.Context, index int, err error) (message string, known bool) {
-	var invalid transactionValidationError
+	var invalid domain.ValidationError
 	switch {
 	case err == nil:
 		return "", true

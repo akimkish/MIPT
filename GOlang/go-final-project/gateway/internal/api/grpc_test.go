@@ -2,24 +2,31 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"net"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "gateway/gen/ledger/v1"
 	"gateway/internal/ledgerclient"
+	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
 type rpcStub struct {
 	pb.UnimplementedLedgerServiceServer
-	add  func(context.Context, *pb.CreateTransactionRequest) (*pb.Transaction, error)
-	bulk func(context.Context, *pb.BulkImportTransactionsRequest) (*pb.BulkImportResponse, error)
+	add    func(context.Context, *pb.CreateTransactionRequest) (*pb.Transaction, error)
+	bulk   func(context.Context, *pb.BulkImportTransactionsRequest) (*pb.BulkImportResponse, error)
+	report func(context.Context, *pb.GetReportSummaryRequest) (*pb.GetReportSummaryResponse, error)
 }
 
 func (s rpcStub) AddTransaction(ctx context.Context, req *pb.CreateTransactionRequest) (*pb.Transaction, error) {
@@ -28,6 +35,10 @@ func (s rpcStub) AddTransaction(ctx context.Context, req *pb.CreateTransactionRe
 
 func (s rpcStub) BulkImportTransactions(ctx context.Context, req *pb.BulkImportTransactionsRequest) (*pb.BulkImportResponse, error) {
 	return s.bulk(ctx, req)
+}
+
+func (s rpcStub) GetReportSummary(ctx context.Context, req *pb.GetReportSummaryRequest) (*pb.GetReportSummaryResponse, error) {
+	return s.report(ctx, req)
 }
 
 func rpcClient(t *testing.T, stub rpcStub) *ledgerclient.Client {
@@ -66,7 +77,7 @@ func TestHTTPMapsGRPCStatus(t *testing.T) {
 				}
 				return nil, status.Error(tc.code, tc.rpcMessage)
 			}})
-			h := NewHandler(c, time.Second)
+			h := newRoutes(c, time.Second)
 			checkResponse(t, request(h, "POST", "/api/transactions", `{"amount":450,"category":"еда","date":"2025-09-10"}`), tc.http, tc.body)
 		})
 	}
@@ -86,12 +97,59 @@ func TestBulkTimeoutAcrossRPC(t *testing.T) {
 				// Возвращаем подтверждённые итоги и пометку о таймауте обработки.
 				return &pb.BulkImportResponse{TimedOut: true, Summary: &pb.BulkImportSummary{Accepted: 1}}, nil
 			}})
-			h := NewHandler(c, 250*time.Millisecond)
+			h := newRoutes(c, 250*time.Millisecond)
 			want := `{"error":"request timeout"}`
 			if soft {
 				want = `{"error":"request timeout","accepted":1,"rejected":0,"errors":[]}`
 			}
 			checkResponse(t, request(h, "POST", "/api/transactions/bulk", `[{},{}]`), 504, want)
+		})
+	}
+}
+
+func TestReportFormatsAcrossRPC(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := jwt.RegisteredClaims{Issuer: "cashapp-auth", Subject: "test", Audience: jwt.ClaimStrings{"cashapp"}, ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}
+	raw, err := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims).SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, query, want string
+		reply             *pb.GetReportSummaryResponse
+	}{
+		{"plain", "", `{"food":150}`, &pb.GetReportSummaryResponse{Totals: map[string]int64{"food": 150}, Total: 150, Percentages: map[string]float64{"food": 75}}},
+		{"detailed", "&details=true", `{"totals":{"food":150},"total":150,"percentages":{"food":75}}`, &pb.GetReportSummaryResponse{Totals: map[string]int64{"food": 150}, Total: 150, Percentages: map[string]float64{"food": 75}}},
+		{"empty plain", "", `{}`, &pb.GetReportSummaryResponse{}},
+		{"empty detailed", "&details=true", `{"totals":{},"total":0,"percentages":{}}`, &pb.GetReportSummaryResponse{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			client := rpcClient(t, rpcStub{report: func(ctx context.Context, req *pb.GetReportSummaryRequest) (*pb.GetReportSummaryResponse, error) {
+				calls.Add(1)
+				auth := metadata.ValueFromIncomingContext(ctx, "authorization")
+				if len(auth) != 1 || auth[0] != raw {
+					return nil, status.Error(codes.Unauthenticated, "unexpected authorization metadata")
+				}
+				// Родительский дедлайн 2s раньше настройки Gateway 10s.
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 3*time.Second || req.GetFrom() != "2025-09-10" || req.GetTo() != "2025-09-11" {
+					return nil, status.Error(codes.Internal, "unexpected request")
+				}
+				return tc.reply, nil
+			}})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			r := httptest.NewRequest("GET", reportPath+tc.query, nil).WithContext(ctx)
+			r.Header.Set("Authorization", "Bearer "+raw)
+			w := httptest.NewRecorder()
+			NewHandler(client, 10*time.Second, pub).ServeHTTP(w, r)
+			checkResponse(t, w, 200, tc.want)
+			if calls.Load() != 1 {
+				t.Fatalf("got %d report calls", calls.Load())
+			}
 		})
 	}
 }

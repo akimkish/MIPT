@@ -29,3 +29,15 @@ func TestRequestTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestBlankJWTConfiguration(t *testing.T) {
+	for _, name := range []string{"JWT_ISSUER", "JWT_AUDIENCE"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, " ")
+			// Ошибка должна появляться до подключения к Ledger.
+			if err := run(); err == nil || err.Error() != name+" must not be blank" {
+				t.Fatalf("configuration error: %v", err)
+			}
+		})
+	}
+}

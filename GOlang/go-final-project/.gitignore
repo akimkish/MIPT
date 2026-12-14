@@ -5,4 +5,7 @@
 
 /.env
 /bin/
-/docs
+/docs/*
+!/docs/audit/
+/docs/audit/*
+!/docs/audit/05-remediation-results.md

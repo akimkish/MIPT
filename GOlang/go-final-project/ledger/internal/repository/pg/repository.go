@@ -17,35 +17,17 @@ import (
 // sqlTimeout ограничивает ожидание PostgreSQL, сохраняя более ранний дедлайн вызывающего кода.
 const sqlTimeout = 5 * time.Second
 
-// executor объединяет SQL-операции, доступные через пул и через отдельную транзакцию.
-type executor interface {
-	// ExecContext выполняет SQL-команду с учётом отмены контекста.
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-	// QueryRowContext запрашивает одну строку с учётом отмены контекста.
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
+// queries выполняет операции только через открытую транзакцию категории.
+type queries struct{ db *sql.Tx }
 
-// queries привязывает запросы к переданному SQL-исполнителю.
-type queries struct{ db executor }
+// Repository владеет ссылкой на пул, закрываемый фабрикой Ledger.
+type Repository struct{ db *sql.DB }
 
-// Repository работает с PostgreSQL через пул, предоставленный фабрикой Ledger.
-type Repository struct {
-	queries
-	// db открывает транзакции и выполняет запросы списка через общий пул.
-	db *sql.DB
-}
+func New(db *sql.DB) *Repository { return &Repository{db: db} }
 
-// New создаёт репозиторий поверх готового пула. Владельцем пула остаётся вызывающий код.
-func New(db *sql.DB) *Repository {
-	return &Repository{queries: queries{db: db}, db: db}
-}
-
-// Проверяем при компиляции, что репозиторий реализует контракты домена.
 var (
-	_ domain.BudgetRepository     = (*Repository)(nil)
-	_ domain.ExpenseRepository    = (*Repository)(nil)
-	_ domain.CategoryTransactions = (*Repository)(nil)
-	_ domain.CategoryTx           = (*queries)(nil)
+	_ domain.Repository = (*Repository)(nil)
+	_ domain.CategoryTx = (*queries)(nil)
 )
 
 // WithinCategory выполняет операции под блокировкой категории в одной SQL-транзакции.
@@ -68,7 +50,7 @@ func (s *Repository) withinCategory(ctx context.Context, category string, fn fun
 
 	// Блокировка отдельным запросом: при READ COMMITTED последующие SELECT
 	// увидят изменения запроса, который удерживал эту категорию перед нами.
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, category); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, domain.Owner(ctx)+":"+category); err != nil {
 		return fmt.Errorf("заблокировать категорию: %w", err)
 	}
 	if err := fn(ctx, &queries{db: tx}); err != nil {
@@ -84,7 +66,7 @@ func (s *Repository) withinCategory(ctx context.Context, category string, fn fun
 // FindBudget различает найденный бюджет, отсутствие строки и ошибку запроса.
 func (q queries) FindBudget(ctx context.Context, category string) (domain.Budget, bool, error) {
 	var raw string
-	err := q.db.QueryRowContext(ctx, `SELECT limit_amount::text FROM budgets WHERE category = $1`, category).Scan(&raw)
+	err := q.db.QueryRowContext(ctx, `SELECT limit_amount::text FROM budgets WHERE category = $1 AND owner_id=$2`, category, domain.Owner(ctx)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Budget{}, false, nil
 	}
@@ -101,7 +83,7 @@ func (q queries) FindBudget(ctx context.Context, category string) (domain.Budget
 // SumByCategory суммирует расходы точно, даже когда результат не помещается в int.
 func (q queries) SumByCategory(ctx context.Context, category string) (*big.Int, error) {
 	var raw string
-	err := q.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount), 0)::text FROM expenses WHERE category = $1`, category).Scan(&raw)
+	err := q.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount), 0)::text FROM expenses WHERE category = $1 AND owner_id=$2`, category, domain.Owner(ctx)).Scan(&raw)
 	if err != nil {
 		return nil, fmt.Errorf("запросить сумму расходов: %w", err)
 	}
@@ -119,9 +101,9 @@ func (q queries) SumByCategory(ctx context.Context, category string) (*big.Int, 
 // InsertExpense вставляет расход и заполняет ID, полученный через RETURNING.
 func (q queries) InsertExpense(ctx context.Context, expense domain.Transaction) (domain.Transaction, error) {
 	err := q.db.QueryRowContext(ctx, `
-  INSERT INTO expenses (amount, category, description, date)
-  VALUES ($1::text::numeric, $2, NULLIF($3, ''), $4::text::date)
-  RETURNING id`, strconv.Itoa(expense.Amount), expense.Category, expense.Description, expense.Date).Scan(&expense.ID)
+  INSERT INTO expenses (amount, category, description, date, owner_id)
+  VALUES ($1::text::numeric, $2, NULLIF($3, ''), $4::text::date,$5)
+  RETURNING id`, strconv.Itoa(expense.Amount), expense.Category, expense.Description, expense.Date, domain.Owner(ctx)).Scan(&expense.ID)
 	if err != nil {
 		return domain.Transaction{}, fmt.Errorf("записать расход: %w", err)
 	}
@@ -141,9 +123,9 @@ func wholePart(value string) (string, error) {
 func (s *Repository) UpsertBudget(ctx context.Context, b domain.Budget) error {
 	return s.withinCategory(ctx, b.Category, func(ctx context.Context, tx *queries) error {
 		_, err := tx.db.ExecContext(ctx, `
-		INSERT INTO budgets (category, limit_amount) VALUES ($1, $2::text::numeric)
-		ON CONFLICT (category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount`,
-			b.Category, strconv.Itoa(b.Limit))
+		INSERT INTO budgets (category, limit_amount,owner_id) VALUES ($1, $2::text::numeric,$3)
+		ON CONFLICT (owner_id,category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount`,
+			b.Category, strconv.Itoa(b.Limit), domain.Owner(ctx))
 		if err != nil {
 			return fmt.Errorf("записать бюджет: %w", err)
 		}
@@ -155,7 +137,7 @@ func (s *Repository) UpsertBudget(ctx context.Context, b domain.Budget) error {
 func (s *Repository) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
 	ctx, cancel := context.WithTimeout(ctx, sqlTimeout)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `SELECT category, limit_amount::text FROM budgets ORDER BY category`)
+	rows, err := s.db.QueryContext(ctx, `SELECT category, limit_amount::text FROM budgets WHERE owner_id=$1 ORDER BY category`, domain.Owner(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("запросить бюджеты: %w", err)
 	}
@@ -186,7 +168,7 @@ func (s *Repository) ListTransactions(ctx context.Context) ([]domain.Transaction
 	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, amount::text, category, description, to_char(date, 'YYYY-MM-DD')
-		FROM expenses ORDER BY date DESC, id DESC`)
+		FROM expenses WHERE owner_id=$1 ORDER BY date DESC, id DESC`, domain.Owner(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("запросить расходы: %w", err)
 	}
@@ -219,8 +201,8 @@ func (s *Repository) Categories(ctx context.Context, from, to string) ([]string,
 	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT DISTINCT category FROM expenses
-		WHERE date BETWEEN $1::text::date AND $2::text::date
-		ORDER BY category`, from, to)
+		WHERE date BETWEEN $1::text::date AND $2::text::date AND owner_id=$3
+		ORDER BY category`, from, to, domain.Owner(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("запросить категории отчёта: %w", err)
 	}
@@ -247,8 +229,8 @@ func (s *Repository) CategoryTotal(ctx context.Context, from, to, category strin
 	var raw string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(amount), 0)::text FROM expenses
-		WHERE date BETWEEN $1::text::date AND $2::text::date AND category = $3`,
-		from, to, category).Scan(&raw)
+		WHERE date BETWEEN $1::text::date AND $2::text::date AND category = $3 AND owner_id=$4`,
+		from, to, category, domain.Owner(ctx)).Scan(&raw)
 	if err != nil {
 		return 0, fmt.Errorf("запросить сумму категории: %w", err)
 	}

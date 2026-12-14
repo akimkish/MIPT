@@ -4,10 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"ledger/internal/auth"
 	rediscache "ledger/internal/cache/redis"
 	"ledger/internal/repository/pg"
 	"ledger/internal/service"
-	"fmt"
 	"log"
 	"net"
 	"net/url"
@@ -29,9 +30,14 @@ const (
 // NewService собирает Ledger из настроек окружения. Вызывающий код вызывает closeFn
 // после успешного запуска. Ошибка Redis не мешает использовать PostgreSQL.
 func NewService(ctx context.Context) (ReportService, func() error, error) {
+	svc, _, closeFn, err := Open(ctx)
+	return svc, closeFn, err
+}
+
+func Open(ctx context.Context) (ReportService, *auth.Server, func() error, error) {
 	db, err := sql.Open("pgx", postgresDSN())
 	if err != nil {
-		return nil, nil, errors.New("PostgreSQL: неверная строка подключения, проверь DATABASE_URL или DB_*")
+		return nil, nil, nil, errors.New("PostgreSQL: неверная строка подключения, проверь DATABASE_URL или DB_*")
 	}
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(5)
@@ -42,28 +48,32 @@ func NewService(ctx context.Context) (ReportService, func() error, error) {
 	if pingErr != nil {
 		_ = db.Close()
 		if pingCause != nil {
-			return nil, nil, fmt.Errorf("PostgreSQL: проверка соединения прервана: %w", pingCause)
+			return nil, nil, nil, fmt.Errorf("PostgreSQL: проверка соединения прервана: %w", pingCause)
 		}
-		return nil, nil, errors.New("PostgreSQL: не удалось подключиться, проверь доступность сервера, базу и учётные данные")
+		return nil, nil, nil, errors.New("PostgreSQL: не удалось подключиться, проверь доступность сервера, базу и учётные данные")
 	}
 	log.Print("PostgreSQL connected")
-	cache := openReportCache(ctx)
+	client := openCache(ctx)
 	closeFn := func() error {
 		var cacheErr error
-		if cache != nil {
-			cacheErr = cache.Close()
+		if client != nil {
+			cacheErr = client.Close()
 		}
 		return errors.Join(cacheErr, db.Close())
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, errors.Join(err, closeFn())
+		return nil, nil, nil, errors.Join(err, closeFn())
+	}
+	issuer, err := auth.New(db)
+	if err != nil {
+		return nil, nil, nil, errors.Join(err, closeFn())
 	}
 	repo := pg.New(db)
-	var reports service.ReportCache
-	if cache != nil {
-		reports = rediscache.New(cache)
+	var cache service.Cache
+	if client != nil {
+		cache = rediscache.New(client)
 	}
-	return service.New(repo, repo, repo, repo, reports), closeFn, nil
+	return service.New(repo, repo, cache), issuer, closeFn, nil
 }
 
 // postgresDSN берёт DATABASE_URL или собирает URL из отдельных настроек PostgreSQL.
@@ -74,7 +84,7 @@ func postgresDSN() string {
 	dbName := envOr("DB_NAME", "cashapp")
 	dsn := url.URL{
 		Scheme:   "postgres",
-		User:     url.UserPassword(envOr("DB_USER", "postgres"), envOr("DB_PASS", "postgres")),
+		User:     url.UserPassword(envOr("DB_USER", "postgres"), os.Getenv("DB_PASS")),
 		Host:     net.JoinHostPort(envOr("DB_HOST", "localhost"), envOr("DB_PORT", "5432")),
 		Path:     "/" + dbName,
 		RawPath:  "/" + url.PathEscape(dbName),
@@ -91,8 +101,8 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// openReportCache проверяет Redis при запуске. Ошибка соединения оставляет доступным расчёт через SQL.
-func openReportCache(ctx context.Context) *redis.Client {
+// openCache проверяет Redis при запуске. Ошибка соединения оставляет доступным чтение через SQL.
+func openCache(ctx context.Context) *redis.Client {
 	db, err := strconv.Atoi(envOr("REDIS_DB", "0"))
 	if err != nil || db < 0 {
 		log.Print("Redis disabled: REDIS_DB must be a non-negative integer")
@@ -111,7 +121,7 @@ func openReportCache(ctx context.Context) *redis.Client {
 	pingCtx, cancel := context.WithTimeout(ctx, cacheTimeout)
 	defer cancel()
 	if err := client.Ping(pingCtx).Err(); err != nil {
-		log.Printf("Redis ping failed, reports will use PostgreSQL if cache is unavailable: %v", err)
+		log.Printf("Redis ping failed, Ledger will use PostgreSQL if cache is unavailable: %v", err)
 	} else {
 		log.Print("Redis connected")
 	}

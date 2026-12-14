@@ -8,17 +8,18 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
-	"ledger"
-	pb "ledger/gen/ledger/v1"
-	"ledger/internal/grpcserver"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"ledger"
+	pb "ledger/gen/ledger/v1"
+	"ledger/internal/grpcserver"
 )
 
 func ledgerPort() (string, error) {
@@ -35,9 +36,12 @@ func ledgerPort() (string, error) {
 
 // serveLedger инициализирует хранилище до объявления готовности gRPC.
 func serveLedger(port string) error {
+	if os.Getenv("JOURNAL_MODE") != "personal" {
+		return fmt.Errorf("set JOURNAL_MODE=personal to enable personal journals")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	svc, closeFn, err := ledger.NewService(ctx)
+	svc, issuer, closeFn, err := ledger.Open(ctx)
 	if err != nil {
 		return err
 	}
@@ -47,7 +51,11 @@ func serveLedger(port string) error {
 		}
 	}()
 
-	addr := net.JoinHostPort("0.0.0.0", port)
+	host := os.Getenv("LEDGER_BIND")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, port)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -55,6 +63,13 @@ func serveLedger(port string) error {
 	server := grpc.NewServer(
 		grpc.MaxSendMsgSize(32<<20), grpc.MaxRecvMsgSize(32<<20),
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if strings.HasPrefix(info.FullMethod, "/"+pb.LedgerService_ServiceDesc.ServiceName+"/") {
+				var err error
+				ctx, err = issuer.Authorize(ctx)
+				if err != nil {
+					return nil, err
+				}
+			}
 			response, err := handler(ctx, req)
 			if info.FullMethod != healthpb.Health_Check_FullMethodName {
 				log.Printf("Ledger RPC %s: %s", info.FullMethod, status.Code(err))
@@ -62,6 +77,7 @@ func serveLedger(port string) error {
 			return response, err
 		}),
 	)
+	pb.RegisterAuthServer(server, issuer)
 	pb.RegisterLedgerServiceServer(server, grpcserver.New(svc))
 	healthService := health.NewServer()
 	healthpb.RegisterHealthServer(server, healthService)

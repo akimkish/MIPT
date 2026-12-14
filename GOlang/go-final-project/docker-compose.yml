@@ -4,15 +4,23 @@ services:
   db:
     image: postgres:16.11-alpine3.22
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: cashapp
+      POSTGRES_USER: "${POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB:-cashapp}"
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cashapp"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4.12-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -24,8 +32,20 @@ services:
       dockerfile: ledger/Dockerfile
     command: ["-serve"]
     environment:
-      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: "${POSTGRES_USER:-postgres}"
+      DB_PASS: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      DB_NAME: "${POSTGRES_DB:-cashapp}"
+      JWT_SIGNING_SEED: "${JWT_SIGNING_SEED:?Set JWT_SIGNING_SEED}"
+      JWT_ISSUER: "${JWT_ISSUER:-cashapp-auth}"
+      JWT_AUDIENCE: "${JWT_AUDIENCE:-cashapp}"
+      JWT_TTL: "${JWT_TTL:-15m}"
       LEDGER_PORT: "50051"
+      LEDGER_BIND: "0.0.0.0"
+      JOURNAL_MODE: "${JOURNAL_MODE:-}"
+      REDIS_ADDR: redis:6379
+      REDIS_DB: "${REDIS_DB:-0}"
     depends_on:
       db:
         condition: service_healthy
@@ -42,9 +62,12 @@ services:
       dockerfile: gateway/Dockerfile
     environment:
       LEDGER_ADDR: ledger:50051
+      JWT_ISSUER: "${JWT_ISSUER:-cashapp-auth}"
+      JWT_AUDIENCE: "${JWT_AUDIENCE:-cashapp}"
+      GATEWAY_BIND: "0.0.0.0"
       REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-2s}"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       ledger:
         condition: service_healthy

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"math/big"
+	"strconv"
 	"sync"
 	"time"
 
@@ -32,7 +35,7 @@ func (s *Service) GetReportSummary(ctx context.Context, from, to string) ([]doma
 		return nil, errors.New("from должна быть не позже to")
 	}
 
-	key := "report:summary:" + from + ":" + to
+	key := "report:summary:v2:" + domain.Owner(ctx) + ":" + from + ":" + to
 	if s.cache != nil {
 		cached, hit, err := s.cache.Get(ctx, key)
 		if cause := ctx.Err(); cause != nil {
@@ -40,12 +43,12 @@ func (s *Service) GetReportSummary(ctx context.Context, from, to string) ([]doma
 		}
 		switch {
 		case err != nil:
-			log.Printf("cache read failed %s: %v", key, err)
+			log.Printf("cache read failed: %v", err)
 		case hit:
-			log.Printf("cache hit %s", key)
+			log.Printf("cache hit")
 			return cached, nil
 		default:
-			log.Printf("cache miss %s", key)
+			log.Printf("cache miss")
 		}
 	}
 
@@ -58,7 +61,7 @@ func (s *Service) GetReportSummary(ctx context.Context, from, to string) ([]doma
 	}
 	if s.cache != nil {
 		if err := s.cache.Set(ctx, key, rows, reportTTL); err != nil {
-			log.Printf("cache write failed %s: %v", key, err)
+			log.Printf("cache write failed: %v", err)
 		}
 	}
 	if cause := ctx.Err(); cause != nil {
@@ -67,20 +70,28 @@ func (s *Service) GetReportSummary(ctx context.Context, from, to string) ([]doma
 	return rows, nil
 }
 
-// GetReportTotals адаптирует отчёт для HTTP, сохраняя формат кеша и CLI.
-func (s *Service) GetReportTotals(ctx context.Context, from, to string) (map[string]int, error) {
+// DetailedReport дополняет суммы за период итогом и долями лимитов из ListBudgets.
+func (s *Service) DetailedReport(ctx context.Context, from, to string) (domain.Report, error) {
 	rows, err := s.GetReportSummary(ctx, from, to)
 	if err != nil {
-		return nil, err
+		return domain.Report{}, err
 	}
-	totals := make(map[string]int, len(rows))
+	totals := make(map[string]int64, len(rows))
 	for _, row := range rows {
-		totals[row.Category] = row.Amount
+		totals[row.Category] = int64(row.Amount)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return domain.Report{}, err
 	}
-	return totals, nil
+	budgets, err := s.ListBudgets(ctx)
+	if err != nil {
+		return domain.Report{}, err
+	}
+	total, percentages, err := reportMetrics(totals, budgets)
+	if err != nil {
+		return domain.Report{}, err
+	}
+	return domain.Report{Totals: totals, Total: total, Percentages: percentages}, nil
 }
 
 // calculateReport запускает запросы по категориям и ждёт работников и heartbeat перед возвратом.
@@ -160,4 +171,33 @@ func reportHeartbeat(ctx context.Context, done chan<- struct{}, logf func(string
 			return
 		}
 	}
+}
+
+// reportMetrics считает итог и долю текущего лимита для категорий с расходами.
+func reportMetrics(totals map[string]int64, budgets []domain.Budget) (int64, map[string]float64, error) {
+	var total int64
+	for _, amount := range totals {
+		if amount < 0 || amount > math.MaxInt64-total {
+			return 0, nil, errors.New("invalid report amount")
+		}
+		total += amount
+	}
+	percentages := make(map[string]float64)
+	for _, b := range budgets {
+		amount, ok := totals[b.Category]
+		if !ok {
+			continue
+		}
+		if b.Limit <= 0 {
+			return 0, nil, errors.New("invalid budget")
+		}
+		ratio := new(big.Rat).SetFrac64(amount, int64(b.Limit))
+		ratio.Mul(ratio, big.NewRat(100, 1))
+		value, err := strconv.ParseFloat(ratio.FloatString(2), 64)
+		if err != nil {
+			return 0, nil, err
+		}
+		percentages[b.Category] = value
+	}
+	return total, percentages, nil
 }

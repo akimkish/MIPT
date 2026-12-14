@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 	"time"
 
 	"ledger/internal/domain"
+	"ledger/internal/repository/memory"
 )
 
 // fromDate задаёт начало фиксированного периода в тестах отчёта.
@@ -34,7 +36,7 @@ func (r reportRepo) CategoryTotal(ctx context.Context, _, _, category string) (i
 	return r.total(ctx, category)
 }
 
-// cacheStub хранит отчёт и метаданные последней записи для проверок кеширования.
+// cacheStub хранит отчёт, бюджеты по ключам и параметры записей.
 type cacheStub struct {
 	// rows хранит массив последней сохранённой сводки.
 	rows []domain.CategoryTotal
@@ -43,7 +45,12 @@ type cacheStub struct {
 	// ttl помогает тесту проверить срок хранения.
 	ttl time.Duration
 	// writes считает записи для различения промаха и попадания.
-	writes int
+	writes       int
+	budgets      map[string][]domain.Budget
+	budgetTTL    time.Duration
+	budgetWrites int
+	budgetGetErr error
+	budgetSetErr error
 }
 
 // Get считает наличие сохранённого массива попаданием в кеш.
@@ -58,26 +65,60 @@ func (c *cacheStub) Set(_ context.Context, key string, rows []domain.CategoryTot
 	return nil
 }
 
-// TestReportTotalsAndCache проверяет расчёт, пустой период и повторное чтение с прежним ключом и TTL.
+func (c *cacheStub) GetBudgets(_ context.Context, key string) ([]domain.Budget, bool, error) {
+	rows, hit := c.budgets[key]
+	return rows, hit, c.budgetGetErr
+}
+
+func (c *cacheStub) SetBudgets(_ context.Context, key string, rows []domain.Budget, ttl time.Duration) error {
+	c.budgetWrites++
+	if c.budgetSetErr != nil {
+		return c.budgetSetErr
+	}
+	if c.budgets == nil {
+		c.budgets = make(map[string][]domain.Budget)
+	}
+	c.budgets[key], c.budgetTTL = rows, ttl
+	return nil
+}
+
+// TestReportTotalsAndCache проверяет независимое обновление сумм и лимитов.
 func TestReportTotalsAndCache(t *testing.T) {
 	for _, categories := range [][]string{{"еда", "транспорт"}, {}} {
 		cache := &cacheStub{}
-		want := make(map[string]int)
+		want := make(map[string]int64)
 		for i, category := range categories {
-			want[category] = 100 + i
+			want[category] = int64(150 + i)
 		}
-		s := New(nil, nil, nil, reportRepo{categories, func(_ context.Context, category string) (int, error) {
-			return want[category], nil
+		s := New(memory.New(), reportRepo{categories, func(_ context.Context, category string) (int, error) {
+			return int(want[category]), nil
 		}}, cache)
-		got, err := s.GetReportTotals(context.Background(), fromDate, toDate)
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("report = %v, %v; want %v", got, err, want)
+		ctx := domain.WithOwner(context.Background(), "owner")
+		for _, step := range []struct {
+			write, visible int
+			expired        bool
+		}{{200, 200, false}, {300, 200, false}, {300, 300, true}} {
+			if err := s.SetBudget(ctx, domain.Budget{Category: "еда", Limit: step.write}); err != nil {
+				t.Fatal(err)
+			}
+			if step.expired {
+				delete(cache.budgets, "budgets:all:v1:owner") // Имитируем естественное истечение.
+			}
+			got, err := s.DetailedReport(ctx, fromDate, toDate)
+			if err != nil || !reflect.DeepEqual(got.Totals, want) {
+				t.Fatalf("report = %v, %v; want %v", got, err, want)
+			}
+			if len(categories) == 0 {
+				if got.Total != 0 || len(got.Percentages) != 0 {
+					t.Fatalf("empty report: %+v", got)
+				}
+			} else if got.Total != 301 || len(got.Percentages) != 1 || got.Percentages["еда"] != 15000/float64(step.visible) {
+				t.Fatalf("report at expected limit %d: %+v", step.visible, got)
+			}
+			s.reports = nil // Успешный второй вызов возможен только из кеша.
 		}
-		s.reports = nil // Успешный второй вызов возможен только из кеша.
-		got, err = s.GetReportTotals(context.Background(), fromDate, toDate)
-		if err != nil || !reflect.DeepEqual(got, want) || cache.writes != 1 ||
-			cache.ttl != 30*time.Second || cache.key != "report:summary:"+fromDate+":"+toDate {
-			t.Fatalf("cached report = %v, %v; cache = %+v", got, err, cache)
+		if cache.writes != 1 || cache.ttl != 30*time.Second || cache.key != "report:summary:v2:owner:"+fromDate+":"+toDate {
+			t.Fatalf("cache = %+v", cache)
 		}
 	}
 }
@@ -110,7 +151,7 @@ func TestReportWorkersAndHeartbeatJoin(t *testing.T) {
 					return 100, nil
 				}
 			}}
-			s := New(nil, nil, nil, repo, nil)
+			s := New(nil, repo, nil)
 			type outcome struct {
 				rows []domain.CategoryTotal
 				err  error
@@ -175,7 +216,7 @@ func TestFailedReportIsNotCached(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			cache := &cacheStub{}
-			s := New(nil, nil, nil, reportRepo{[]string{"a"}, func(_ context.Context, _ string) (int, error) {
+			s := New(nil, reportRepo{[]string{"a"}, func(_ context.Context, _ string) (int, error) {
 				if mode == "cancel" {
 					cancel()
 					return 100, nil
@@ -186,5 +227,56 @@ func TestFailedReportIsNotCached(t *testing.T) {
 				t.Fatalf("partial report or cache write: rows=%v err=%v cache=%+v", rows, err, cache)
 			}
 		})
+	}
+}
+
+func TestMetrics(t *testing.T) {
+	total, p, err := reportMetrics(map[string]int64{"food": 150, "travel": 20}, []domain.Budget{{Category: "food", Limit: 200}})
+	if err != nil || total != 170 || len(p) != 1 || p["food"] != 75 {
+		t.Fatal(total, p, err)
+	}
+	_, p, err = reportMetrics(map[string]int64{"x": 1}, []domain.Budget{{Category: "x", Limit: 32}})
+	if err != nil || p["x"] != 3.13 {
+		t.Fatal(p, err)
+	}
+	total, p, err = reportMetrics(nil, nil)
+	if err != nil || total != 0 || len(p) != 0 {
+		t.Fatal(total, p, err)
+	}
+}
+
+// Неудачное чтение лимитов не превращает полный отчёт в успешный ответ.
+// Кеш сумм остаётся пригодным для следующего запроса.
+type failingBudgetReads struct {
+	domain.Repository
+}
+
+func (failingBudgetReads) ListBudgets(context.Context) ([]domain.Budget, error) {
+	return nil, errors.New("budgets unavailable")
+}
+func TestDetailedReportBudgetReadFailure(t *testing.T) {
+	cache := &cacheStub{}
+	s := New(failingBudgetReads{}, reportRepo{[]string{"food"}, func(context.Context, string) (int, error) { return 150, nil }}, cache)
+	if _, err := s.DetailedReport(context.Background(), fromDate, toDate); err == nil {
+		t.Fatal("budget read error hidden")
+	}
+	if cache.writes != 1 {
+		t.Fatalf("sum cache writes=%d", cache.writes)
+	}
+	repo := memory.New()
+	s.repo = repo
+	s.reports = nil
+	if err := s.SetBudget(context.Background(), domain.Budget{Category: "food", Limit: 200}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.DetailedReport(context.Background(), fromDate, toDate)
+	if err != nil || got.Total != 150 || got.Percentages["food"] != 75 || cache.writes != 1 {
+		t.Fatalf("report=%+v err=%v", got, err)
+	}
+}
+
+func TestMetricsOverflow(t *testing.T) {
+	if _, _, err := reportMetrics(map[string]int64{"a": math.MaxInt64, "b": 1}, nil); err == nil {
+		t.Fatal("overflow accepted")
 	}
 }

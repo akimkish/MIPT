@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +26,11 @@ func main() {
 
 // run подключается к Ledger по gRPC, запускает HTTP-сервер и освобождает ресурсы при выходе.
 func run() error {
+	for _, name := range []string{"JWT_ISSUER", "JWT_AUDIENCE"} {
+		if value, ok := os.LookupEnv(name); ok && strings.TrimSpace(value) == "" {
+			return fmt.Errorf("%s must not be blank", name)
+		}
+	}
 	timeout, err := requestTimeout()
 	if err != nil {
 		return err
@@ -48,9 +54,19 @@ func run() error {
 			log.Printf("close Ledger: %v", err)
 		}
 	}()
+	keyCtx, stopKey := context.WithTimeout(ctx, timeout)
+	key, err := svc.VerificationKey(keyCtx)
+	stopKey()
+	if err != nil {
+		return err
+	}
+	host := os.Getenv("GATEWAY_BIND")
+	if host == "" {
+		host = "127.0.0.1"
+	}
 	server := &http.Server{
-		Addr:              ":8080",
-		Handler:           api.NewHandler(svc, timeout),
+		Addr:              host + ":8080",
+		Handler:           api.NewHandler(svc, timeout, key),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

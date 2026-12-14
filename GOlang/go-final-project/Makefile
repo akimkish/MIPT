@@ -3,12 +3,20 @@
 # Compose тоже читает .env. Make загружает из него настройки в формате KEY=value.
 -include .env
 POSTGRES_HOST_PORT ?= 5432
-HOST_DATABASE_URL ?= postgres://postgres:postgres@localhost:$(POSTGRES_HOST_PORT)/cashapp?sslmode=disable
-
-PROTOC ?= protoc
-PROTOC_GEN_GO ?= protoc-gen-go
-PROTOC_GEN_GO_GRPC ?= protoc-gen-go-grpc
-PROTO_FILE := ledger/v1/ledger.proto
+POSTGRES_USER ?= postgres
+POSTGRES_DB ?= cashapp
+JWT_ISSUER ?= cashapp-auth
+JWT_AUDIENCE ?= cashapp
+JWT_TTL ?= 15m
+export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB JWT_SIGNING_SEED JWT_ISSUER JWT_AUDIENCE JWT_TTL
+# libpq-переменные не требуют URL-экранирования пароля.
+export PGHOST := localhost
+export PGPORT := $(POSTGRES_HOST_PORT)
+export PGUSER := $(POSTGRES_USER)
+export PGPASSWORD := $(POSTGRES_PASSWORD)
+export PGDATABASE := $(POSTGRES_DB)
+export PGSSLMODE := disable
+HOST_DATABASE_URL ?=
 
 .PHONY: build test proto migrate-up migrate-down compose-up compose-down logs
 
@@ -22,18 +30,12 @@ test:
 	cd ledger && go test ./...
 
 proto:
-	@test "$$($(PROTOC) --version)" = "libprotoc 29.3" || { echo "Install protoc 29.3" >&2; exit 1; }
-	@test "$$($(PROTOC_GEN_GO) --version)" = "protoc-gen-go v1.36.5" || { echo "Install protoc-gen-go v1.36.5" >&2; exit 1; }
-	@test "$$($(PROTOC_GEN_GO_GRPC) --version)" = "protoc-gen-go-grpc 1.5.1" || { echo "Install protoc-gen-go-grpc v1.5.1" >&2; exit 1; }
 	@set -e; for module in gateway ledger; do \
 		mkdir -p "$$module/gen"; \
-		go_path="example.com/go-services/$$module/gen/ledger/v1"; \
-		$(PROTOC) -I proto \
-		  --plugin=protoc-gen-go="$$(command -v $(PROTOC_GEN_GO))" \
-		  --plugin=protoc-gen-go-grpc="$$(command -v $(PROTOC_GEN_GO_GRPC))" \
-		  --go_out="$$module/gen" --go_opt=paths=source_relative --go_opt="M$(PROTO_FILE)=$$go_path" \
-		  --go-grpc_out="$$module/gen" --go-grpc_opt=paths=source_relative --go-grpc_opt="M$(PROTO_FILE)=$$go_path" \
-		  "$(PROTO_FILE)"; \
+		protoc -I proto \
+		  --go_out="$$module/gen" --go_opt=paths=source_relative \
+		  --go-grpc_out="$$module/gen" --go-grpc_opt=paths=source_relative \
+		  ledger/v1/ledger.proto; \
 	done
 
 migrate-up:

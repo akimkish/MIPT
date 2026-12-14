@@ -65,27 +65,6 @@ func (r *Repository) WithinCategory(ctx context.Context, _ string, fn func(conte
 	return nil
 }
 
-// FindBudget ищет лимит по категории и отдельно сообщает, найден ли он.
-func (r *Repository) FindBudget(ctx context.Context, category string) (domain.Budget, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return (categoryOps{repo: r}).FindBudget(ctx, category)
-}
-
-// SumByCategory суммирует целые рубли одной категории без переполнения int.
-func (r *Repository) SumByCategory(ctx context.Context, category string) (*big.Int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return (categoryOps{repo: r}).SumByCategory(ctx, category)
-}
-
-// InsertExpense добавляет расход и назначает следующий учебный ID.
-func (r *Repository) InsertExpense(ctx context.Context, e domain.Transaction) (domain.Transaction, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return (categoryOps{repo: r}).InsertExpense(ctx, e)
-}
-
 // UpsertBudget обновляет лимит категории под мьютексом.
 func (r *Repository) UpsertBudget(ctx context.Context, b domain.Budget) error {
 	r.mu.Lock()

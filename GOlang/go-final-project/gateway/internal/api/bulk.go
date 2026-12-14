@@ -93,11 +93,10 @@ func readBulkTransactions(w http.ResponseWriter, r *http.Request) ([]ledgerclien
 
 // bulkStopped возвращает 504 с известными исходами при дедлайне и прекращает ответ при отмене клиентом.
 func bulkStopped(w http.ResponseWriter, ctx context.Context, err error, summary *ledgerclient.BulkImportSummary) bool {
-	cause := ctx.Err()
-	switch {
-	case errors.Is(cause, context.Canceled):
+	switch requestStopReason(ctx, err) {
+	case canceled:
 		return true
-	case errors.Is(cause, context.DeadlineExceeded), deadlineExceeded(err):
+	case timedOut:
 		if summary == nil {
 			writeError(w, http.StatusGatewayTimeout, "request timeout")
 			return true
@@ -107,6 +106,6 @@ func bulkStopped(w http.ResponseWriter, ctx context.Context, err error, summary 
 		writeJSON(w, http.StatusGatewayTimeout, response)
 		return true
 	default:
-		return requestCanceled(err)
+		return false
 	}
 }

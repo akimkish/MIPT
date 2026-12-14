@@ -21,7 +21,7 @@ func NewMemoryService() Service { return NewStore().service }
 // NewStore создаёт пустое демонстрационное хранилище.
 func NewStore() *Store {
 	repo := memory.New()
-	return &Store{repo: repo, service: service.New(repo, repo, repo, nil, nil)}
+	return &Store{repo: repo, service: service.New(repo, nil, nil)}
 }
 
 // defaultStore поддерживает прежние учебные функции пакета с общим хранилищем в памяти.

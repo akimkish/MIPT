@@ -305,7 +305,7 @@ func TestPostgresDSN(t *testing.T) {
 
 // TestInvalidReportDates проверяет, что неверный диапазон отклоняется до обращения к репозиторию.
 func TestInvalidReportDates(t *testing.T) {
-	store := service.New(nil, nil, nil, nil, nil)
+	store := service.New(nil, nil, nil)
 	for _, bounds := range [][2]string{
 		{"not-a-date", "2025-09-10"},
 		{"2025-09-10", "2025-02-29"},

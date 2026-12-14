@@ -15,7 +15,7 @@ import (
 func TestImportTransactions(t *testing.T) {
 	ctx := context.Background()
 	repo := memory.New()
-	s := New(repo, repo, repo, nil, nil)
+	s := New(repo, nil, nil)
 	if err := s.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 500}); err != nil {
 		t.Fatal(err)
 	}

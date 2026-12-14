@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"ledger"
+	"ledger/internal/domain"
 )
 
 // main запускает команду и сообщает об ошибке верхнего уровня.
@@ -55,6 +56,11 @@ func printReport(from, to string) error {
 			log.Printf("close Ledger: %v", err)
 		}
 	}()
+	id := os.Getenv("LEDGER_OWNER_ID")
+	if id == "" {
+		return fmt.Errorf("LEDGER_OWNER_ID required for local SQL report")
+	}
+	ctx = domain.WithOwner(ctx, id)
 	report, err := svc.GetReportSummary(ctx, from, to)
 	if err != nil {
 		return err

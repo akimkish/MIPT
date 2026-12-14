@@ -52,7 +52,7 @@ func checkResponse(t *testing.T, w *httptest.ResponseRecorder, status int, body 
 
 // TestRoutesAndEmptyLists проверяет пустые списки, JSON-ответ ping и заголовок Allow.
 func TestRoutesAndEmptyLists(t *testing.T) {
-	h := NewHandler(reportStub{Service: newTestService()}, 2*time.Second)
+	h := newRoutes(reportStub{Service: newTestService()}, 2*time.Second)
 	for _, tc := range []struct {
 		method, path, body, allow string
 		code                      int
@@ -94,14 +94,14 @@ func decodeResponse[T any](t *testing.T, w *httptest.ResponseRecorder, status in
 }
 
 // Готовим бюджет через HTTP API и сразу проверяем, что POST вернул ожидаемые поля.
-func setFoodBudget(t *testing.T, h http.Handler, limit int64) BudgetResponse {
+func setFoodBudget(t *testing.T, h http.Handler, limit int64) BudgetDTO {
 	t.Helper()
-	body, err := json.Marshal(CreateBudgetRequest{Category: "еда", Limit: limit})
+	body, err := json.Marshal(BudgetDTO{Category: "еда", Limit: limit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := decodeResponse[BudgetResponse](t, request(h, "POST", "/api/budgets", string(body)), 201)
-	want := BudgetResponse{Category: "еда", Limit: limit}
+	got := decodeResponse[BudgetDTO](t, request(h, "POST", "/api/budgets", string(body)), 201)
+	want := BudgetDTO{Category: "еда", Limit: limit}
 	if got != want {
 		t.Fatalf("POST budget: got %+v, want %+v", got, want)
 	}
@@ -111,11 +111,11 @@ func setFoodBudget(t *testing.T, h http.Handler, limit int64) BudgetResponse {
 // TestBudgets проверяет создание, обновление и последующее чтение бюджета.
 func TestBudgets(t *testing.T) {
 	t.Run("create_and_update", func(t *testing.T) {
-		h := NewHandler(reportStub{Service: newTestService()}, 2*time.Second)
+		h := newRoutes(reportStub{Service: newTestService()}, 2*time.Second)
 		// Повторный POST с той же категорией обновляет лимит. GET должен вернуть один бюджет.
 		for _, limit := range []int64{1000, 500} {
 			want := setFoodBudget(t, h, limit)
-			got := decodeResponse[[]BudgetResponse](t, request(h, "GET", "/api/budgets", ""), 200)
+			got := decodeResponse[[]BudgetDTO](t, request(h, "GET", "/api/budgets", ""), 200)
 			if len(got) != 1 || got[0] != want {
 				t.Fatalf("GET budgets: got %+v, want only %+v", got, want)
 			}
@@ -129,7 +129,7 @@ func TestTransactions(t *testing.T) {
 	for _, scenario := range []string{"ok", "exceeded"} {
 		t.Run(scenario, func(t *testing.T) {
 			// В каждом подтесте отдельный роутер с пустым хранилищем, поэтому первый ID равен 1.
-			h := NewHandler(reportStub{Service: newTestService()}, 2*time.Second)
+			h := newRoutes(reportStub{Service: newTestService()}, 2*time.Second)
 			setFoodBudget(t, h, 500)
 			saved := decodeResponse[TransactionResponse](t, request(h, "POST", "/api/transactions", purchase), 201)
 			want := TransactionResponse{ID: 1, Amount: 450, Category: "еда", Description: "Обед", Date: "2025-09-10"}
@@ -173,7 +173,7 @@ func TestBadRequests(t *testing.T) {
 		{"body_too_large", "/api/budgets", strings.Repeat(" ", (1<<20)+1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := NewHandler(reportStub{Service: newTestService()}, 2*time.Second)
+			h := newRoutes(reportStub{Service: newTestService()}, 2*time.Second)
 			// После каждого ответа 400 проверяем оба списка. Ошибочный запрос не должен ничего сохранить.
 			got := decodeResponse[errorResponse](t, request(h, "POST", tc.path, tc.body), 400)
 			if strings.TrimSpace(got.Error) == "" {
@@ -187,7 +187,7 @@ func TestBadRequests(t *testing.T) {
 
 // TestParallelTransactionsRespectBudget сверяет итоги двух одновременных запросов к сервису в памяти.
 func TestParallelTransactionsRespectBudget(t *testing.T) {
-	h := NewHandler(reportStub{Service: newTestService()}, 2*time.Second)
+	h := newRoutes(reportStub{Service: newTestService()}, 2*time.Second)
 	checkResponse(t, request(h, "POST", "/api/budgets", `{"category":"food","limit":500}`),
 		201, `{"category":"food","limit":500}`)
 
@@ -217,7 +217,7 @@ func TestParallelTransactionsRespectBudget(t *testing.T) {
 
 // TestStorageReadFailure проверяет нейтральный JSON-ответ 500 при сбое чтения.
 func TestStorageReadFailure(t *testing.T) {
-	h := NewHandler(reportStub{Service: failedReads{newTestService()}}, 2*time.Second)
+	h := newRoutes(reportStub{Service: failedReads{newTestService()}}, 2*time.Second)
 	for _, path := range []string{"/api/budgets", "/api/transactions"} {
 		t.Run(path, func(t *testing.T) {
 			checkResponse(t, request(h, "GET", path, ""), 500, `{"error":"internal server error"}`)
@@ -232,9 +232,10 @@ type reportStub struct {
 	report func(context.Context, string, string) (map[string]int64, error)
 }
 
-// GetReportTotals делегирует работу функции, заданной в тесте.
-func (s reportStub) GetReportTotals(ctx context.Context, from, to string) (map[string]int64, error) {
-	return s.report(ctx, from, to)
+// DetailedReport делегирует работу функции, заданной в тесте.
+func (s reportStub) DetailedReport(ctx context.Context, from, to string) (ledgerclient.Report, error) {
+	totals, err := s.report(ctx, from, to)
+	return ledgerclient.Report{Totals: totals}, err
 }
 
 // reportPath задаёт фиксированный период для HTTP-тестов отчёта.
@@ -259,7 +260,7 @@ func TestReportHTTP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false
-			h := NewHandler(reportStub{report: func(_ context.Context, from, to string) (map[string]int64, error) {
+			h := newRoutes(reportStub{report: func(_ context.Context, from, to string) (map[string]int64, error) {
 				called = true
 				if from != "2025-09-10" || to != "2025-09-11" {
 					t.Fatalf("unexpected range %s..%s", from, to)
@@ -278,7 +279,7 @@ func TestReportHTTP(t *testing.T) {
 func TestReportDeadline(t *testing.T) {
 	for _, err := range []error{errors.New("driver-specific cancellation"), nil} {
 		t.Run(fmt.Sprint(err), func(t *testing.T) {
-			h := NewHandler(reportStub{report: func(ctx context.Context, _, _ string) (map[string]int64, error) {
+			h := newRoutes(reportStub{report: func(ctx context.Context, _, _ string) (map[string]int64, error) {
 				<-ctx.Done()
 				return map[string]int64{"еда": 450}, err
 			}}, 5*time.Millisecond)
@@ -291,7 +292,7 @@ func TestReportDeadline(t *testing.T) {
 func TestClientCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h := NewHandler(reportStub{report: func(ctx context.Context, _, _ string) (map[string]int64, error) {
+	h := newRoutes(reportStub{report: func(ctx context.Context, _, _ string) (map[string]int64, error) {
 		cancel()
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -311,7 +312,7 @@ func TestBulkImportHTTP(t *testing.T) {
 	const over = `{"amount":51,"category":"еда","date":"2025-09-10"}`
 	const zero = `{"amount":0,"category":"еда","date":"2025-09-10"}`
 	t.Run("mixed", func(t *testing.T) {
-		h := NewHandler(reportStub{Service: newTestService()}, 2*time.Second)
+		h := newRoutes(reportStub{Service: newTestService()}, 2*time.Second)
 		setFoodBudget(t, h, 500)
 		checkResponse(t, request(h, "POST", path+"?workers=1", "["+valid+","+over+","+zero+"]"), 200,
 			`{"accepted":1,"rejected":2,"errors":[{"index":1,"error":"budget exceeded"},{"index":2,"error":"сумма транзакции должна быть больше нуля"}]}`)
@@ -321,7 +322,7 @@ func TestBulkImportHTTP(t *testing.T) {
 		}
 	})
 	t.Run("empty", func(t *testing.T) {
-		h := NewHandler(reportStub{Service: newTestService()}, time.Second)
+		h := newRoutes(reportStub{Service: newTestService()}, time.Second)
 		checkResponse(t, request(h, "POST", path, "[]"), 200, `{"accepted":0,"rejected":0,"errors":[]}`)
 	})
 	for _, tc := range []struct{ query, body string }{
@@ -331,7 +332,7 @@ func TestBulkImportHTTP(t *testing.T) {
 	} {
 		t.Run(tc.query+tc.body, func(t *testing.T) {
 			// Встроенный сервис равен nil: неожиданный вызов импорта приведёт к падению теста.
-			h := NewHandler(reportStub{}, time.Second)
+			h := newRoutes(reportStub{}, time.Second)
 			got := decodeResponse[errorResponse](t, request(h, "POST", path+tc.query, tc.body), 400)
 			if got.Error == "" {
 				t.Fatal("missing error message")
@@ -355,7 +356,7 @@ func (s bulkStub) ImportTransactions(ctx context.Context, txs []ledgerclient.Tra
 // TestBulkDeadline проверяет 504 с подтверждёнными результатами из заглушки импорта.
 func TestBulkDeadline(t *testing.T) {
 	started := make(chan struct{})
-	h := NewHandler(bulkStub{call: func(ctx context.Context, txs []ledgerclient.Transaction, workers int) (*ledgerclient.BulkImportSummary, error) {
+	h := newRoutes(bulkStub{call: func(ctx context.Context, txs []ledgerclient.Transaction, workers int) (*ledgerclient.BulkImportSummary, error) {
 		if workers != 4 || len(txs) != 3 {
 			t.Errorf("workers=%d, txs=%v", workers, txs)
 		}

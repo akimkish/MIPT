@@ -8,6 +8,8 @@ import "google/protobuf/empty.proto";
 import "google/protobuf/duration.proto";
 
 service LedgerService {
+  rpc ImportCSV(CSVFile) returns (BulkImportSummary);
+  rpc ExportCSV(google.protobuf.Empty) returns (CSVFile);
   rpc AddTransaction(CreateTransactionRequest) returns (Transaction);
   rpc ListTransactions(google.protobuf.Empty) returns (ListTransactionsResponse);
   rpc SetBudget(CreateBudgetRequest) returns (Budget);
@@ -59,6 +61,8 @@ message GetReportSummaryRequest {
 
 message GetReportSummaryResponse {
   map<string, int64> totals = 1;
+  int64 total = 2;
+  map<string, double> percentages = 3;
 }
 
 message BulkImportTransactionsRequest {
@@ -85,3 +89,14 @@ message BulkImportResponse {
   BulkImportSummary summary = 1;
   bool timed_out = 2;
 }
+
+message CSVFile { bytes data = 1; }
+
+service Auth {
+  rpc Register(Credentials) returns (google.protobuf.Empty);
+  rpc Login(Credentials) returns (AccessToken);
+  rpc VerificationKey(google.protobuf.Empty) returns (Key);
+}
+message Credentials { string username = 1; string password = 2; }
+message AccessToken { string token = 1; }
+message Key { bytes public_key = 1; }

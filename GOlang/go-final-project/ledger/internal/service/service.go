@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"log"
 	"math/big"
 	"time"
 
@@ -18,60 +19,49 @@ type ReportRepository interface {
 	CategoryTotal(ctx context.Context, from, to, category string) (int, error)
 }
 
-// ReportCache отличает отсутствие ключа от сбоя кеша.
-type ReportCache interface {
+const budgetsTTL = 15 * time.Second
+
+// Cache хранит суммы отчётов и списки бюджетов, отличая промах от ошибки.
+type Cache interface {
 	// Get отличает попадание, промах и ошибку чтения кеша.
 	Get(ctx context.Context, key string) (rows []domain.CategoryTotal, hit bool, err error)
 	// Set сохраняет готовый отчёт с переданным TTL.
 	Set(ctx context.Context, key string, rows []domain.CategoryTotal, ttl time.Duration) error
+	GetBudgets(ctx context.Context, key string) (rows []domain.Budget, hit bool, err error)
+	SetBudgets(ctx context.Context, key string, rows []domain.Budget, ttl time.Duration) error
 }
 
 // Service выполняет бизнес-правила через репозитории и кеш, переданные конструктору.
 type Service struct {
-	// budgets обслуживает запись и чтение бюджетов.
-	budgets domain.BudgetRepository
-	// expenses читает список расходов вне транзакции проверки бюджета.
-	expenses domain.ExpenseRepository
-	// categories выполняет проверку и вставку под общей блокировкой категории.
-	categories domain.CategoryTransactions
+	repo domain.Repository
 	// reports читает категории и суммы из хранилища.
 	reports ReportRepository
-	// cache может быть nil, тогда отчёт всегда читает репозиторий.
-	cache ReportCache
+	// При nil кеш отключён: оба чтения выполняет репозиторий.
+	cache Cache
 	// reportSlots ограничивает SQL-запросы сумм одновременно для всех отчётов этого сервиса.
 	reportSlots chan struct{}
 }
 
 // New собирает сервис из интерфейсов и ограничивает число параллельных запросов сумм.
-func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository, categories domain.CategoryTransactions, reports ReportRepository, cache ReportCache) *Service {
-	return &Service{budgets: budgets, expenses: expenses, categories: categories, reports: reports, cache: cache, reportSlots: make(chan struct{}, 4)}
+func New(repo domain.Repository, reports ReportRepository, cache Cache) *Service {
+	return &Service{repo: repo, reports: reports, cache: cache, reportSlots: make(chan struct{}, 4)}
 }
 
-// SetBudget проверяет поля бюджета перед передачей в репозиторий.
+// SetBudget сохраняет лимит в репозитории. Кеш списка обновляется по TTL.
 func (s *Service) SetBudget(ctx context.Context, b domain.Budget) error {
 	if err := b.Validate(); err != nil {
-		return err
+		return domain.ValidationError{Cause: err}
 	}
-	return s.budgets.UpsertBudget(ctx, b)
+	return s.repo.UpsertBudget(ctx, b)
 }
-
-// transactionValidationError сохраняет текст ошибки для клиента и обозначает отказ
-// до обращения к базе данных.
-type transactionValidationError struct{ err error }
-
-// Error сохраняет сообщение доменной валидации для ответа клиенту.
-func (e transactionValidationError) Error() string { return e.err.Error() }
-
-// Unwrap открывает исходную ошибку для errors.Is и errors.As.
-func (e transactionValidationError) Unwrap() error { return e.err }
 
 // CreateTransaction проверяет поля и бюджет в одной операции записи и возвращает подтверждённый ID.
 func (s *Service) CreateTransaction(ctx context.Context, expense domain.Transaction) (domain.Transaction, error) {
 	if err := expense.Validate(); err != nil {
-		return domain.Transaction{}, transactionValidationError{err: err}
+		return domain.Transaction{}, domain.ValidationError{Cause: err}
 	}
 	var saved domain.Transaction
-	err := s.categories.WithinCategory(ctx, expense.Category, func(ctx context.Context, tx domain.CategoryTx) error {
+	err := s.repo.WithinCategory(ctx, expense.Category, func(ctx context.Context, tx domain.CategoryTx) error {
 		budget, found, err := tx.FindBudget(ctx, expense.Category)
 		if err != nil {
 			return err
@@ -95,12 +85,46 @@ func (s *Service) CreateTransaction(ctx context.Context, expense domain.Transact
 	return saved, nil
 }
 
-// ListBudgets передаёт чтение бюджетов настроенному репозиторию.
+// ListBudgets кеширует список владельца; PostgreSQL остаётся источником данных.
 func (s *Service) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	return s.budgets.ListBudgets(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := "budgets:all:v1:" + domain.Owner(ctx)
+	if s.cache != nil {
+		rows, hit, err := s.cache.GetBudgets(ctx, key)
+		if cause := ctx.Err(); cause != nil {
+			return nil, cause
+		}
+		if err != nil {
+			log.Printf("budget cache read failed: %v", err)
+		} else if hit {
+			return rows, nil
+		}
+	}
+
+	rows, err := s.repo.ListBudgets(ctx)
+	if cause := ctx.Err(); cause != nil {
+		return nil, cause
+	}
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = []domain.Budget{}
+	}
+	if s.cache != nil {
+		if err := s.cache.SetBudgets(ctx, key, rows, budgetsTTL); err != nil {
+			log.Printf("budget cache write failed: %v", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // ListTransactions передаёт чтение расходов настроенному репозиторию.
 func (s *Service) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
-	return s.expenses.ListTransactions(ctx)
+	return s.repo.ListTransactions(ctx)
 }

@@ -29,20 +29,10 @@ type TransactionResponse struct {
 	Date string `json:"date"`
 }
 
-// CreateBudgetRequest описывает JSON для записи лимита категории в целых рублях.
-type CreateBudgetRequest struct {
-	// Category содержит название категории.
+// BudgetDTO описывает лимит категории в целых рублях для POST и GET.
+type BudgetDTO struct {
 	Category string `json:"category"`
-	// Limit измеряется в целых рублях и задаёт предел расходов категории.
-	Limit int64 `json:"limit"`
-}
-
-// BudgetResponse описывает JSON сохранённого бюджета.
-type BudgetResponse struct {
-	// Category содержит название категории.
-	Category string `json:"category"`
-	// Limit измеряется в целых рублях и задаёт предел расходов категории.
-	Limit int64 `json:"limit"`
+	Limit    int64  `json:"limit"`
 }
 
 // toTransaction переносит поля запроса в модель Ledger без присвоения ID.
@@ -59,16 +49,6 @@ func transactionResponse(tx ledgerclient.Transaction) TransactionResponse {
 		ID: tx.ID, Amount: tx.Amount, Category: tx.Category,
 		Description: tx.Description, Date: tx.Date,
 	}
-}
-
-// toBudget переносит категорию и лимит в доменную модель.
-func (req CreateBudgetRequest) toBudget() ledgerclient.Budget {
-	return ledgerclient.Budget{Category: req.Category, Limit: req.Limit}
-}
-
-// budgetResponse преобразует сохранённый бюджет в DTO ответа.
-func budgetResponse(b ledgerclient.Budget) BudgetResponse {
-	return BudgetResponse{Category: b.Category, Limit: b.Limit}
 }
 
 // bulkImportErrorResponse показывает причину отказа и позицию элемента в исходном массиве.

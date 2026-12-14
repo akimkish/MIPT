@@ -15,24 +15,23 @@ type handler struct {
 	store ledgerclient.Service
 }
 
-// NewHandler возвращает маршрутизатор Gateway с журналированием запросов.
+// newRoutes возвращает маршрутизатор Gateway с журналированием запросов.
 // Переданное хранилище обслуживает операции с бюджетами и расходами.
-func NewHandler(store ledgerclient.Service, timeout time.Duration) http.Handler {
+func newRoutes(store ledgerclient.Service, timeout time.Duration) http.Handler {
 	h := &handler{store: store}
-	route := http.HandlerFunc(h.route)
-	timed := withRequestTimeout(timeout)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Для bulk даже ранний 504 включает пустую сводку.
-		if (r.URL.Path == bulkTransactionsPath && r.Method == http.MethodPost) ||
-			!requestStopped(w, r.Context(), nil) {
-			route.ServeHTTP(w, r)
-		}
-	}))
 	return logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
-			timed.ServeHTTP(w, r)
-			return
+		path := r.URL.Path
+		if path == "/api" || strings.HasPrefix(path, "/api/") {
+			timed, cancel := requestWithTimeout(r, timeout)
+			defer cancel()
+			// Обработчик bulk формирует сводку даже при раннем 504.
+			isBulk := path == bulkTransactionsPath && r.Method == http.MethodPost
+			if !isBulk && requestStopped(w, timed.Context(), nil) {
+				return
+			}
+			r = timed
 		}
-		route.ServeHTTP(w, r)
+		h.route(w, r)
 	}))
 }
 
@@ -62,6 +61,8 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		methodNotAllowed(w, "GET")
+	case "/api/transactions/csv":
+		h.csv(w, r)
 	case bulkTransactionsPath:
 		if r.Method == http.MethodPost {
 			h.importTransactions(w, r)
@@ -110,11 +111,7 @@ func (h *handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 	tx := req.toTransaction()
 
 	saved, err := h.store.CreateTransaction(r.Context(), tx)
-	if requestStopped(w, r.Context(), err) {
-		return
-	}
-	if err != nil {
-		writeLedgerError(w, err)
+	if rpcFailed(w, r.Context(), err) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, transactionResponse(saved))
@@ -123,11 +120,7 @@ func (h *handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 // listTransactions преобразует снимок расходов Ledger в HTTP-ответ.
 func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 	snapshot, err := h.store.ListTransactions(r.Context())
-	if requestStopped(w, r.Context(), err) {
-		return
-	}
-	if err != nil {
-		writeLedgerError(w, err)
+	if rpcFailed(w, r.Context(), err) {
 		return
 	}
 	response := make([]TransactionResponse, len(snapshot))
@@ -141,7 +134,7 @@ func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 
 // createBudget проверяет новый лимит и передаёт его в Ledger для записи по категории.
 func (h *handler) createBudget(w http.ResponseWriter, r *http.Request) {
-	var req CreateBudgetRequest
+	var req BudgetDTO
 	if err := readJSON(w, r, &req); err != nil {
 		if !requestStopped(w, r.Context(), err) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -149,31 +142,22 @@ func (h *handler) createBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	budget := req.toBudget()
-	err := h.store.SetBudget(r.Context(), budget)
-	if requestStopped(w, r.Context(), err) {
+	err := h.store.SetBudget(r.Context(), ledgerclient.Budget{Category: req.Category, Limit: req.Limit})
+	if rpcFailed(w, r.Context(), err) {
 		return
 	}
-	if err != nil {
-		writeLedgerError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, budgetResponse(budget))
+	writeJSON(w, http.StatusCreated, req)
 }
 
 // listBudgets преобразует сохранённые бюджеты в HTTP-ответ.
 func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
 	snapshot, err := h.store.ListBudgets(r.Context())
-	if requestStopped(w, r.Context(), err) {
+	if rpcFailed(w, r.Context(), err) {
 		return
 	}
-	if err != nil {
-		writeLedgerError(w, err)
-		return
-	}
-	response := make([]BudgetResponse, len(snapshot))
+	response := make([]BudgetDTO, len(snapshot))
 	for i, budget := range snapshot {
-		response[i] = budgetResponse(budget)
+		response[i] = BudgetDTO{Category: budget.Category, Limit: budget.Limit}
 	}
 	if !requestStopped(w, r.Context(), nil) {
 		writeJSON(w, http.StatusOK, response)

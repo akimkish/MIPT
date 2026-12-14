@@ -16,6 +16,9 @@ type Budget = domain.Budget
 // CategoryTotal — сумма расходов категории в отчёте.
 type CategoryTotal = domain.CategoryTotal
 
+// Report содержит суммы за период и доли текущих лимитов.
+type Report = domain.Report
+
 // ErrBudgetExceeded обозначает отказ из-за превышения лимита категории.
 var ErrBudgetExceeded = domain.ErrBudgetExceeded
 
@@ -54,6 +57,6 @@ type ReportService interface {
 	Service
 	// GetReportSummary возвращает привычный для CLI массив сумм по категориям.
 	GetReportSummary(ctx context.Context, from, to string) ([]CategoryTotal, error)
-	// GetReportTotals возвращает суммы по категориям за период с включительными границами.
-	GetReportTotals(ctx context.Context, from, to string) (map[string]int, error)
+	// DetailedReport возвращает суммы и доли лимитов за период с включительными границами.
+	DetailedReport(ctx context.Context, from, to string) (Report, error)
 }
