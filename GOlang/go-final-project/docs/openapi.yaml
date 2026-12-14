@@ -1,0 +1,800 @@
+openapi: 3.0.3
+info:
+  title: "Система аналитики личных трат"
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8080
+    description: Локальный Gateway; порт опубликован docker-compose.yml на loopback.
+  - url: "{gateway}"
+    description: Локальный прокси Swagger UI из инструкции README.
+    variables:
+      gateway:
+        default: http://127.0.0.1:8081
+        description: Адрес Swagger UI с проксированием запросов к локальному Gateway.
+security:
+  - BearerAuth: []
+tags:
+  - name: Доступ
+    description: Проверка Gateway и получение JWT.
+  - name: Бюджеты
+    description: Лимиты категорий владельца.
+  - name: Расходы
+    description: Запись и чтение расходов владельца.
+  - name: Отчёты
+    description: Суммы за включительный период.
+  - name: Импорт и экспорт
+    description: CSV и пакетный JSON.
+paths:
+  /ping:
+    get:
+      operationId: ping
+      summary: Проверить доступность Gateway
+      description: Локальная проверка HTTP, без JWT и вызова Ledger.
+      tags:
+        - Доступ
+      responses:
+        "200":
+          description: JSON-строка, тело присутствует.
+          content:
+            application/json:
+              schema:
+                type: string
+                enum:
+                  - pong
+              example: pong
+      security: []
+  /auth/register:
+    post:
+      operationId: registerAccount
+      summary: Зарегистрировать аккаунт
+      description:
+        Открытая операция. Регистрация создаёт пустой личный журнал; вход выдаёт JWT. Неверные значения
+        учётных данных при регистрации дают 400, при входе 401. Некорректная структура JSON в обоих случаях даёт
+        400 invalid credentials.
+      tags:
+        - Доступ
+      responses:
+        "201":
+          description: Аккаунт создан.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptyObject"
+              example: {}
+        "400":
+          description: Неверная структура JSON (invalid credentials); либо недопустимые username/password.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: invalid credentials
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+        "409":
+          description: Имя пользователя уже занято.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: username unavailable
+      security: []
+      requestBody:
+        required: true
+        description: Тело запроса.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Credentials"
+            example:
+              username: demo-student
+              password: Demo-password-2026!
+  /auth/login:
+    post:
+      operationId: login
+      summary: Получить JWT
+      description:
+        Открытая операция. Регистрация создаёт пустой личный журнал; вход выдаёт JWT. Неверные значения
+        учётных данных при регистрации дают 400, при входе 401. Некорректная структура JSON в обоих случаях даёт
+        400 invalid credentials.
+      tags:
+        - Доступ
+      responses:
+        "200":
+          description: JWT выдан. Значение примера демонстрационное.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessToken"
+              example:
+                token: demo.jwt.signature
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - no-store
+              description: Запрет кеширования ответа с JWT.
+        "400":
+          description: Неверная структура JSON (invalid credentials).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: invalid credentials
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+        "401":
+          description:
+            Неверные username/password или недопустимая длина. Заголовок WWW-Authenticate в этой ветке
+            не устанавливается.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: invalid credentials
+      security: []
+      requestBody:
+        required: true
+        description: Тело запроса.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Credentials"
+            example:
+              username: demo-student
+              password: Demo-password-2026!
+  /api/budgets:
+    get:
+      operationId: listBudgets
+      summary: Получить бюджеты
+      description: Все бюджеты владельца, по категории, без параметров и пагинации.
+      tags:
+        - Бюджеты
+      responses:
+        "200":
+          description: Массив бюджетов; при отсутствии [].
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Budget"
+              example:
+                - category: еда
+                  limit: 500
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+    post:
+      operationId: setBudget
+      summary: Установить лимит категории
+      description:
+        Создаёт или заменяет лимит категории владельца. Лимит действует на расходы за всё время; уменьшение
+        ниже уже потраченной суммы разрешено.
+      tags:
+        - Бюджеты
+      responses:
+        "201":
+          description: Установленный лимит; тот же статус при замене.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Budget"
+              example:
+                category: еда
+                limit: 500
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+      requestBody:
+        required: true
+        description: Тело запроса.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Budget"
+            example:
+              category: еда
+              limit: 500
+  /api/transactions:
+    get:
+      operationId: listTransactions
+      summary: Получить расходы
+      description: Все расходы владельца по убыванию даты и ID, без параметров и пагинации.
+      tags:
+        - Расходы
+      responses:
+        "200":
+          description: Массив расходов; при отсутствии [].
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Transaction"
+              example:
+                - id: 1
+                  amount: 150
+                  category: еда
+                  description: Обед
+                  date: "2026-12-10"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+    post:
+      operationId: createTransaction
+      summary: Записать расход
+      description:
+        Проверяет сумму, категорию и дату, затем общий расход категории относительно бюджета. В новом
+        журнале после бюджета 500 пример на 150 принят; вариант overBudget на 351 после него даёт 409. ID назначает
+        хранилище.
+      tags:
+        - Расходы
+      responses:
+        "201":
+          description: Сохранённый расход, включая ID и description (даже пустое).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transaction"
+              example:
+                id: 1
+                amount: 150
+                category: еда
+                description: Обед
+                date: "2026-12-10"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/BudgetExceeded"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+      requestBody:
+        required: true
+        description: Тело запроса.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTransactionRequest"
+            examples:
+              accepted:
+                summary: Допустимый расход после лимита 500
+                value:
+                  amount: 150
+                  category: еда
+                  description: Обед
+                  date: "2026-12-10"
+              overBudget:
+                summary: "Отказ после расхода 150: 150 + 351 > 500"
+                value:
+                  amount: 351
+                  category: еда
+                  description: Проверка лимита
+                  date: "2026-12-11"
+  /api/reports/summary:
+    get:
+      operationId: getReportSummary
+      summary: Получить отчёт за период
+      description:
+        from и to обязательны, обе границы включены, from <= to. Только точная строка details=true включает
+        расширенный ответ; любое другое значение выбирает карту сумм. Кеш сумм до 30 секунд.
+      tags:
+        - Отчёты
+      responses:
+        "200":
+          description: Карта сумм либо расширенный объект по details. Пустой простой отчёт {}, расширенный {"totals":{},"total":0,"percentages":{}}.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/Totals"
+                  - $ref: "#/components/schemas/DetailedReport"
+              examples:
+                plain:
+                  value:
+                    еда: 150
+                detailed:
+                  value:
+                    totals:
+                      еда: 150
+                    total: 150
+                    percentages:
+                      еда: 30
+                emptyPlain:
+                  value: {}
+                emptyDetailed:
+                  value:
+                    totals: {}
+                    total: 0
+                    percentages: {}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: Начальная дата включительно.
+          schema:
+            type: string
+            format: date
+            pattern: ^\d{4}-\d{2}-\d{2}$
+            description: Существующая календарная дата YYYY-MM-DD без времени.
+          example: "2026-12-01"
+        - name: to
+          in: query
+          required: true
+          description: Конечная дата включительно.
+          schema:
+            type: string
+            format: date
+            pattern: ^\d{4}-\d{2}-\d{2}$
+            description: Существующая календарная дата YYYY-MM-DD без времени.
+          example: "2026-12-31"
+        - name: details
+          in: query
+          required: false
+          description:
+            Точная строка true включает totals, total и percentages. При отсутствии или другом значении
+            возвращается только карта сумм.
+          schema:
+            type: string
+            default: "false"
+          example: "true"
+  /api/transactions/csv:
+    get:
+      operationId: exportTransactionsCSV
+      summary: Выгрузить расходы в CSV
+      description:
+        Все расходы владельца, без фильтра периода и без ID. UTF-8, запятая, LF, кавычки по правилам
+        CSV. Пустой журнал возвращает строку заголовка с переводом строки.
+      tags:
+        - Импорт и экспорт
+      responses:
+        "200":
+          description: "CSV-файл, Content-Type: text/csv; charset=utf-8."
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: "amount,category,description,date
+
+                150,еда,Обед,2026-12-10
+
+                "
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              example: attachment; filename="transactions.csv"
+              description: Имя скачиваемого файла.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+    post:
+      operationId: importTransactionsCSV
+      summary: Импортировать CSV
+      description:
+        Сырой файл в теле POST, без multipart и без полей формы. UTF-8 без BOM и NUL, максимум 1 МиБ;
+        точный заголовок amount,category,description,date и запятая. Синтаксис всего файла проверяется до записи.
+        Затем записи обрабатываются последовательно, каждый успех сохраняется отдельно. Ошибки строк дают HTTP 200
+        и сводку; index обозначает физическую строку начала записи, заголовок имеет номер 1. При системной ошибке
+        или 504 подтверждённые записи могут остаться, частичная сводка не возвращается.
+      tags:
+        - Импорт и экспорт
+      responses:
+        "200":
+          description: Построчная сводка; только заголовок даёт accepted=0, rejected=0, errors=[].
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportSummary"
+              example:
+                accepted: 1
+                rejected: 1
+                errors:
+                  - index: 3
+                    error: invalid transaction
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/Timeout"
+      requestBody:
+        required: true
+        description:
+          "Содержимое файла; в curl используйте --data-binary @expenses.csv. Content-Type: text/csv;
+          charset=utf-8."
+        content:
+          text/csv:
+            schema:
+              type: string
+            example: "amount,category,description,date
+
+              150,еда,Обед,2026-12-10
+
+              0,еда,,2026-12-11
+
+              "
+  /api/transactions/bulk:
+    post:
+      operationId: importTransactionsBulk
+      summary: Импортировать пакет JSON
+      description:
+        "Тело является массивом DTO, а не объектом с transactions. Форма и типы всех элементов проверяются
+        до вызова Ledger, неверный тип или null даёт 400 без импорта. Предметные ошибки возвращаются в сводке с
+        200, включая превышение бюджета. Каждый успех фиксируется отдельно. index начинается с нуля и соответствует
+        исходному массиву; errors сортируется по index. При нескольких workers порядок записи не гарантирован. Для
+        воспроизводимого примера выберите workers=1. После одиночного расхода 150 из сценария первый элемент 100
+        принят, второй 251 отклонён: 150+100+251>500. Для [] результат нулевой. При 504 сводка содержит только подтверждённые
+        исходы; не начатые и неподтверждённые записи не учитываются. Если транспорт не доставил сводку, ответ содержит
+        только error."
+      tags:
+        - Импорт и экспорт
+      responses:
+        "200":
+          description: Итоговая сводка; errors всегда массив.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportSummary"
+              example:
+                accepted: 1
+                rejected: 1
+                errors:
+                  - index: 1
+                    error: budget exceeded
+        "504":
+          description: Таймаут с частичной сводкой либо только error.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/Error"
+                  - $ref: "#/components/schemas/BulkTimeoutSummary"
+              examples:
+                partial:
+                  value:
+                    error: request timeout
+                    accepted: 1
+                    rejected: 0
+                    errors: []
+                unknown:
+                  value:
+                    error: request timeout
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+      parameters:
+        - name: workers
+          in: query
+          required: false
+          description: Ровно одно целое значение. Пустое, повторное, нецелое или значение вне диапазона даёт 400.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+            default: 4
+          example: 1
+      requestBody:
+        required: true
+        description: Тело запроса.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: "#/components/schemas/BulkTransactionInput"
+            example:
+              - amount: 100
+                category: еда
+                description: Обед
+                date: "2026-12-12"
+              - amount: 251
+                category: еда
+                description: Сверх лимита
+                date: "2026-12-12"
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description:
+        "Authorization: Bearer <JWT>. В Authorize вставьте только token из POST /auth/login. EdDSA, обязательны
+        exp, iss, aud и непустой sub; срок по умолчанию 15m (JWT_TTL). Обновление через повторный вход, refresh
+        token отсутствует. Только демонстрационный пример: demo.jwt.signature."
+  schemas:
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Сообщение об ошибке.
+    CreateTransactionRequest:
+      type: object
+      required:
+        - amount
+        - category
+        - date
+      properties:
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 999999999999
+          description: Положительная сумма в целых рублях, максимум включён.
+        category:
+          type: string
+          minLength: 1
+          pattern: \S
+          description: Непустая категория, не состоящая только из пробелов. Пробелы по краям не удаляются.
+        description:
+          type: string
+          default: ""
+          description: Необязательное описание. При пропуске сохраняется и возвращается пустая строка.
+        date:
+          type: string
+          format: date
+          pattern: ^\d{4}-\d{2}-\d{2}$
+          description: Существующая календарная дата YYYY-MM-DD без времени.
+    Transaction:
+      type: object
+      required:
+        - id
+        - amount
+        - category
+        - description
+        - date
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Назначенный хранилищем ID; значение в примере условное.
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 999999999999
+          description: Положительная сумма в целых рублях, максимум включён.
+        category:
+          type: string
+          minLength: 1
+          pattern: \S
+          description: Непустая категория, не состоящая только из пробелов. Пробелы по краям не удаляются.
+        description:
+          type: string
+          default: ""
+          description: Необязательное описание. При пропуске сохраняется и возвращается пустая строка.
+        date:
+          type: string
+          format: date
+          pattern: ^\d{4}-\d{2}-\d{2}$
+          description: Существующая календарная дата YYYY-MM-DD без времени.
+    Budget:
+      type: object
+      required:
+        - category
+        - limit
+      properties:
+        category:
+          type: string
+          minLength: 1
+          pattern: \S
+          description: Непустая категория, не состоящая только из пробелов. Пробелы по краям не удаляются.
+        limit:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 999999999999
+          description: Положительная сумма в целых рублях, максимум включён.
+    Credentials:
+      type: object
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+          description: 1-100 байтов UTF-8, без пробелов по краям. Ограничение в байтах, а не символах.
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          description: 12-72 байта UTF-8.
+    AccessToken:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+          description: "JWT для Authorization: Bearer <token>."
+    EmptyObject:
+      type: object
+      additionalProperties: false
+      description: Ровно {}, тело присутствует.
+    Totals:
+      type: object
+      additionalProperties:
+        type: integer
+        format: int64
+        minimum: 0
+      description: Категория → сумма расходов в целых рублях; пустой период даёт {}.
+    DetailedReport:
+      type: object
+      required:
+        - totals
+        - total
+        - percentages
+      properties:
+        totals:
+          $ref: "#/components/schemas/Totals"
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Сумма за период в целых рублях.
+        percentages:
+          type: object
+          additionalProperties:
+            type: number
+            format: double
+          description:
+            Категория → сумма за период / текущий лимит × 100, округление до сотых. Только категории
+            с расходами и бюджетом; может превышать 100 после уменьшения лимита. Пустая карта {}.
+    ImportIssue:
+      type: object
+      required:
+        - index
+        - error
+      properties:
+        index:
+          type: integer
+          format: int64
+          minimum: 0
+          description:
+            "JSON bulk: исходный индекс от нуля. CSV: физическая строка начала записи, от 2 (заголовок
+            имеет номер 1); многострочные поля влияют на нумерацию."
+        error:
+          type: string
+          description: Причина отказа конкретной записи.
+    ImportSummary:
+      type: object
+      required:
+        - accepted
+        - rejected
+        - errors
+      properties:
+        accepted:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число подтверждённых записей.
+        rejected:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число подтверждённых отказов.
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImportIssue"
+          description: Подтверждённые отказы; при отсутствии всегда [], не null.
+    BulkTimeoutSummary:
+      allOf:
+        - $ref: "#/components/schemas/ImportSummary"
+        - type: object
+          required:
+            - error
+          properties:
+            error:
+              type: string
+              enum:
+                - request timeout
+    BulkTransactionInput:
+      type: object
+      description:
+        Поля DTO проверяются на тип и null до импорта. Пропущенные поля получают нулевые значения; предметные
+        ошибки (включая пропуски обязательных для расхода значений) возвращаются в сводке с HTTP 200. Неизвестные
+        ненулевые поля игнорируются.
+      properties:
+        amount:
+          type: integer
+          format: int64
+          description: "Допустимый расход: 1-999999999999 руб.; прочие целые значения дают отказ элемента."
+        category:
+          type: string
+        description:
+          type: string
+          default: ""
+        date:
+          type: string
+          description: "Допустимый расход: календарная дата YYYY-MM-DD; неверная строка даёт отказ элемента."
+  responses:
+    BadRequest:
+      description: Неверное тело, параметры или предметная валидация. Текст зависит от причины.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: expected one JSON object
+    Unauthorized:
+      description: Отсутствующий, недействительный или истёкший JWT; также отказ повторной проверки Ledger.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: unauthorized
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            enum:
+              - Bearer
+          description: Предлагаемая схема авторизации.
+    InternalError:
+      description: Внутренняя ошибка или недоступность Ledger. Детали скрыты.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: internal server error
+    Timeout:
+      description: Исчерпан дедлайн запроса.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: request timeout
+    BudgetExceeded:
+      description: Расход превышает лимит категории; запись не создана.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: budget exceeded
